@@ -1,0 +1,794 @@
+"""两段式抢购：点亮即点 → 判定二级界面（余额不足/可购买/秒关）。
+
+用法：
+    sniper snipe-flow --image <二级页面截图>     # 离线判定某张图（不抓屏、不点击）
+    sniper snipe-flow                            # dry-run：识别 + 模拟点击 + 判定二级页
+    sniper snipe-flow --live --elevate           # 真实点击解锁按钮
+    sniper snipe-flow --live --elevate --allow-buy   # 额外点「购买」（充值确认后再用）
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import cv2
+import numpy as np
+from loguru import logger
+from rich.console import Console
+from rich.table import Table
+
+from ..flows.buy_flow import BuyFlowConfig, BuyFlowRunner, BuyOutcome, burst_region, evidence_from_frame
+from ..flows.click_once import ClickOnceRunner, ClickOutcome
+from ..geometry import Rect
+from ..safety import StopRequested
+from ..vision.button import probe_button
+from ..vision.dialog import DialogState, dialog_rois, probe_dialog
+from ..vision.ocr import shared_engine
+from ..vision.parse import parse_duration_seconds
+from ..win.clock import ClockWarp
+from ..win.clock_worker import ClockClient
+from ..win.elevation import is_admin, likely_higher_integrity, relaunch_elevated
+from ..win.hotkey import HotkeyListener
+from ..win.input import InputController
+from ..win.window import is_foreground, same_geometry
+from ._common import boot, find_window, frame_from_image, open_source, read_image, resolve_layout
+from .version import version_stamp
+
+EXIT_OK = 0
+EXIT_NOT_READY = 3
+EXIT_ABORTED = 4
+EXIT_NOT_FOREGROUND = 5
+EXIT_NEED_ADMIN = 6
+EXIT_NO_BALANCE = 7
+
+
+def add_parser(sub: argparse._SubParsersAction) -> None:
+    p = sub.add_parser("snipe-flow", help="点亮即点 + 二级界面判定（余额不足等）")
+    p.add_argument("--image", type=Path, default=None, help="离线：对一张二级页面截图做判定")
+    p.add_argument("--live", action="store_true", help="真实点击（默认 dry-run）")
+    p.add_argument("--elevate", action="store_true", help="以管理员权限重启（游戏权限更高时必须）")
+    p.add_argument("--launcher-mode", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--allow-buy", action="store_true", help="额外点击二级页的「购买」（充值确认后再用）")
+    p.add_argument(
+        "--burst",
+        action="store_true",
+        help="连点模式：倒计时到 trigger 秒后按随机间隔持续点击购买，直到弹窗消失（隐含 --allow-buy）",
+    )
+    p.add_argument("--unlock-roi", default="btn_action", help="解锁按钮 ROI")
+    p.add_argument("--timeout", type=float, default=None, help="等待按钮点亮的秒数")
+    p.add_argument(
+        "--loop",
+        nargs="?",
+        type=int,
+        const=0,
+        default=None,
+        help="循环模式：抢完→刷新→再抢。--loop 用配置的轮数，--loop 5 表示最多 5 轮（隐含 --burst）",
+    )
+    p.add_argument(
+        "--clock-warp",
+        action="store_true",
+        help="时钟前移：读倒计时 <= trigger 秒时把系统时钟快进 N 秒并立即连点（隐含 --burst，需管理员）",
+    )
+    p.add_argument("--rehearse", action="store_true", help="用参考图和模拟倒计时演练两阶段，禁止真实输入")
+    p.add_argument("--warp-seconds", type=float, default=None, help="系统时钟快进秒数（默认取配置 clock_warp_seconds）")
+    p.add_argument("--warp-trigger", type=float, default=None, help="读到剩余多少秒时触发前移（默认取配置 clock_warp_trigger_s）")
+    p.add_argument("--save-dir", type=Path, default=None, help="证据目录")
+    p.set_defaults(func=run)
+
+
+def _offline(args: argparse.Namespace, settings, console: Console) -> int:
+    img = read_image(args.image)
+    frame = frame_from_image(img)
+    layout, src = resolve_layout(settings, frame.size, "flow")
+    w, h = frame.size
+    rois = dialog_rois(layout, w, h)
+    probe = probe_dialog(
+        frame.crop_safe(rois["bg"]), frame.crop_safe(rois["banner"]), frame.crop_safe(rois["buy"])
+    )
+    console.print(f"布局 {src}  图片 {w}x{h}")
+    console.print(f"二级界面判定: [bold]{probe.state.value}[/bold]  {probe.describe()}")
+    if probe.state is DialogState.ABSENT:
+        unlock = frame.crop(layout.resolve(args.unlock_roi, w, h))
+        bp = probe_button(unlock)
+        console.print(f"（图片不是二级界面）列表按钮状态: {bp.describe()}")
+        return EXIT_NOT_READY
+    if probe.state is DialogState.NO_BALANCE:
+        console.print("[red]余额不足：请充值后重试。本流程不会点击「充值」或「购买」。[/red]")
+        return EXIT_NO_BALANCE
+    console.print(f"购买按钮: {probe.buy.describe() if probe.buy else '-'}")
+    console.print(f"价格颜色: {probe.price_color.value}")
+    if probe.state is DialogState.PURCHASE_READY and not settings.buy.allow_buy:
+        console.print("[yellow]可购买，但 buy.allow_buy=false，仅定位不点击[/yellow]")
+    if settings.buy.burst_enabled:
+        _offline_burst(args, settings, console, frame, layout, rois)
+    return EXIT_OK
+
+
+def _offline_burst(args, settings, console: Console, frame, layout, rois) -> None:
+    """用同一张静态图模拟连点决策（只记录坐标，不发送输入）。"""
+    from ..flows.buy_flow import BuyFlowConfig, BuyFlowRunner
+    from ..safety import SafetyCfg, SafetyGuard
+    from ..vision.ocr import shared_engine
+
+    ocr = shared_engine()
+    guard = SafetyGuard(SafetyCfg(dry_run=True, click_budget=500, min_click_interval_ms=0))
+    cfg = BuyFlowConfig.from_settings(settings.buy, settings.snipe)
+    cfg.max_burst_clicks = 5 if not args.rehearse else 3
+    cfg.max_burst_s = 3.0
+    cfg.burst_wait_s = 3.0 if args.rehearse else 1.0
+    clicks: list[tuple[float, float]] = []
+
+    def reader(_f) -> float | None:
+        crop = frame.crop_safe(rois["countdown"])
+        line = ocr.read_line(crop) if crop is not None else None
+        return parse_duration_seconds(line.text) if line and line.ok else None
+
+    clock = ClockWarp(settings.buy.clock_warp_seconds, restore_after_s=0, dry_run=True)
+    if args.rehearse:
+        console.print(f"参考图 OCR 读数 {reader(frame)}，以下使用模拟倒计时，不改系统时间")
+        threshold = cfg.clock_warp_trigger_s
+        readings = iter([f"剩余{threshold + 0.5}秒", f"剩余{threshold}秒", "剩余0秒"])
+        def simulated_reader(_):
+            return parse_duration_seconds(next(readings, "剩余0秒"))
+
+    runner = BuyFlowRunner(
+        guard=guard,
+        cfg=cfg,
+        frame_provider=lambda: frame,
+        clicker=lambda x, y, label: (clicks.append((x, y)), True)[1],
+        rois=rois,
+        countdown_reader=simulated_reader if args.rehearse else reader,
+        clock_warp_fn=clock.warp if cfg.clock_warp_enabled else None,
+    )
+    try:
+        result = runner.run()
+    finally:
+        clock.close()
+    if args.rehearse and not (result.clock_simulated and len(clicks) == cfg.max_burst_clicks and not clock.pending_offset_s):
+        raise RuntimeError("二级演练未完成，请检查参考图及配置")
+    table = Table(title="连点决策模拟（静态图，仅记录坐标）", show_header=False)
+    table.add_row("结果", "两阶段离线演练通过" if args.rehearse else result.outcome.value)
+    table.add_row("说明", "参考图不随点击变化，达到模拟次数后结束" if args.rehearse else result.reason)
+    if result.clock_simulated:
+        table.add_row("模拟时钟", f"触发于 {result.clock_warp_at_s:.2f}s，已模拟回正")
+    table.add_row("触发时剩余", f"{result.countdown_s:.2f}s" if result.countdown_s is not None else "读不到")
+    table.add_row("点击次数", str(result.buy_clicks))
+    if result.measured_intervals_ms:
+        iv = result.measured_intervals_ms
+        table.add_row("模拟调用间隔", f"{min(iv):.0f}~{max(iv):.0f}ms（均值 {sum(iv) / len(iv):.0f}ms）")
+    table.add_row("坐标", "; ".join(f"({x:.0f},{y:.0f})" for x, y in clicks[:3]) + (" ..." if len(clicks) > 3 else ""))
+    console.print(table)
+
+
+def _apply_mode(args, settings) -> None:
+    """The launcher confirmation describes every action it can trigger."""
+    if getattr(args, "launcher_mode", False):
+        settings.buy.allow_buy = False
+        settings.buy.burst_enabled = False
+        settings.buy.clock_warp_enabled = False
+        settings.safety.stop_hotkey = "f12"
+        settings.window.require_foreground = True
+    if args.burst or args.loop is not None or args.clock_warp:
+        settings.buy.burst_enabled = True
+        settings.buy.allow_buy = True
+    elif args.allow_buy:
+        settings.buy.allow_buy = True
+
+    if args.clock_warp:
+        settings.buy.clock_warp_enabled = True
+    if args.warp_seconds is not None:
+        settings.buy.clock_warp_seconds = args.warp_seconds
+    if args.warp_trigger is not None:
+        settings.buy.clock_warp_trigger_s = args.warp_trigger
+
+    if args.warp_seconds is not None or args.warp_trigger is not None:
+        settings.buy = type(settings.buy).model_validate(settings.buy.model_dump())
+
+
+def run(args: argparse.Namespace) -> int:
+    if args.image and args.live:
+        raise ValueError("静态图片不允许 --live")
+    if args.rehearse and (args.live or args.loop is not None or args.image or args.elevate):
+        raise ValueError("离线演练不可与真实点击、循环、外部图片或提权同时使用")
+    settings, guard = boot(args, "flow", live=args.live)
+    if args.rehearse:
+        args.clock_warp = True
+        refs = settings.root / "assets" / "reference"
+        sample = frame_from_image(read_image(refs / "list_unlocked_1365x768.png"))
+        layout = settings.load_layout_for(sample.size)
+        if not probe_button(sample.crop(layout.resolve(args.unlock_roi, *sample.size))).ready:
+            raise RuntimeError("列表参考图未识别到可用按钮")
+        print("离线演练：列表参考图按钮已识别，切换至购买弹窗参考图。")
+        args.image = refs / "buy_dialog_1365x768.png"
+    console = Console()
+
+    _apply_mode(args, settings)
+
+    if args.loop is not None:
+        if args.loop > 0:
+            settings.loop.max_rounds = args.loop
+        loop_enabled = True
+    else:
+        loop_enabled = False
+
+    if settings.buy.burst_enabled:
+        # 连点节奏由 burst_click_min/max 控制，安全层的 250ms 下限会把频率压到 4/s 以下
+        guard.budget.min_interval_ms = settings.buy.burst_min_gap_ms
+        console.print(
+            f"连点参数: 按压 {settings.buy.burst_press_ms}ms  目标周期 "
+            f"{settings.buy.burst_click_min_ms}~{settings.buy.burst_click_max_ms}ms  "
+            f"安全层最小间隔 {settings.buy.burst_min_gap_ms}ms"
+        )
+        if settings.buy.clock_warp_enabled and (guard.dry_run or args.image):
+            console.print("仅模拟时钟偏移和点击，不修改 Windows 时间。")
+        elif settings.buy.clock_warp_enabled:
+            console.print(
+                f"[bold]时钟前移[/bold]: 剩余 <= {settings.buy.clock_warp_trigger_s:.1f}s 时把系统时钟快进 "
+                f"{settings.buy.clock_warp_seconds:.1f}s 并立即连点，"
+                f"{settings.buy.clock_warp_restore_s:.0f}s 后回正（需管理员）"
+            )
+
+    if args.image is not None:
+        return _offline(args, settings, console)
+
+    if args.timeout is not None:
+        settings.snipe.timeout_s = args.timeout
+
+    if args.live and args.elevate and not is_admin():
+        console.print("[yellow]正在请求管理员权限重新启动（会弹出 UAC 确认）…[/yellow]")
+        rc = relaunch_elevated([a for a in sys.argv[1:] if a != "--elevate"])
+        console.print("已提交提权请求" if rc > 32 else f"提权失败/被取消 (rc={rc})")
+        return EXIT_OK if rc > 32 else EXIT_NEED_ADMIN
+
+    info = find_window(settings, "flow")
+    if args.live and not is_admin() and likely_higher_integrity(info.pid):
+        console.print("[red]游戏以更高权限运行[/red]，点击会被系统丢弃。请用管理员运行或加 --elevate。")
+        return EXIT_NEED_ADMIN
+    if settings.window.require_foreground and not is_foreground(info.hwnd):
+        console.print("[red]游戏窗口不在前台[/red]，请先切到游戏后重试。")
+        return EXIT_NOT_FOREGROUND
+
+    layout, src = resolve_layout(settings, info.size, "flow")
+    if args.live and layout.bounds_warnings(*info.size):
+        raise ValueError("检测框越界，请重新标定后再试")
+    def check_target():
+        if not same_geometry(info):
+            guard.stop.request("游戏窗口位置、尺寸或 DPI 已变化，请重新预览后再启动")
+            guard.check()
+        return is_foreground(info.hwnd)
+
+    w, h = info.size
+    unlock_roi = layout.resolve(args.unlock_roi, w, h)
+    unlock_screen = Rect(info.client_x + unlock_roi.x, info.client_y + unlock_roi.y, unlock_roi.w, unlock_roi.h)
+    dialog_rois_live = dialog_rois(layout, w, h)
+    # 整窗抓取（降到 1920 识别），二级界面判定需要跨区域看背景与弹窗
+    full_rect = info.client_rect
+
+    console.print(
+        f"窗口 {info.client_w}x{info.client_h}  布局 {src}\n"
+        f"解锁按钮 {unlock_roi} -> 屏幕 {unlock_screen}\n"
+        f"模式 {'[red]LIVE 真实点击[/red]' if args.live else '[green]DRY-RUN 不点击[/green]'}  "
+        f"二级={('[red]连点抢购[/red]' if settings.buy.burst_enabled else '[red]单次购买[/red]') if settings.buy.allow_buy else '只判定不购买'}"
+        + (
+            f"  目标周期={settings.buy.burst_click_min_ms}~{settings.buy.burst_click_max_ms}ms"
+            f" 触发=剩余{settings.buy.trigger_remaining_s:.1f}s"
+            f" 上限={settings.buy.max_burst_clicks}次/{settings.buy.max_burst_s:.0f}s"
+            if settings.buy.burst_enabled
+            else ""
+        )
+        + (
+            f"\n流程 刷新循环：{'无限轮' if settings.loop.max_rounds <= 0 else f'最多 {settings.loop.max_rounds} 轮'}，"
+            f"二级窗口消失后延迟 {settings.loop.refresh_delay_ms}ms 再刷新；"
+            "除 F12 外任何异常都自动回到「监测购买按钮」"
+            if loop_enabled
+            else ""
+        )
+    )
+    console.print(f"代码版本: {version_stamp()}")
+    if not settings.buy.allow_buy:
+        console.print(
+            "[yellow]提示：本次只做识别与定位，不会点「购买」。[/yellow]\n"
+            "      要单次购买加 [bold]--allow-buy[/bold]；要连点抢购加 [bold]--burst[/bold]"
+        )
+
+    ocr = shared_engine()
+    if settings.buy.burst_enabled and not ocr.available:
+        console.print("[yellow]OCR 不可用：将无法读倒计时，只能等购买按钮点亮后再连点[/yellow]")
+
+    def read_countdown(frame) -> float | None:
+        crop = frame.crop_safe(dialog_rois_live["countdown"])
+        if crop is None or crop.size == 0:
+            return None
+        line = ocr.read_line(crop)
+        if line is None or not line.ok:
+            return None
+        return parse_duration_seconds(line.text)
+
+    source = open_source(settings)
+    evidence_dir = args.save_dir or (settings.recordings_dir / f"flow_{datetime.now():%Y%m%d_%H%M%S}")
+    hotkeys = HotkeyListener(
+        settings.safety.stop_hotkey,
+        settings.safety.marker_hotkey,
+        on_stop=lambda reason: guard.stop.request(reason),
+        on_marker=lambda note: logger.bind(scope="flow").info(f"标记: {note}"),
+    )
+    if not hotkeys.start() and args.live:
+        source.close()
+        hotkeys.stop()
+        logger.bind(scope="flow").error("急停热键不可用，已取消真实操作")
+        return EXIT_ABORTED
+
+    controller: InputController | None = None
+    if args.live:
+        controller = InputController(guard, method=settings.safety.click_method)
+
+    def full_frame():
+        f = source.grab(full_rect)
+        guard.heartbeat()
+        return f
+
+    burst_rect = burst_region(dialog_rois_live).translate(info.client_x, info.client_y)
+
+    def burst_frame():
+        frame = source.grab(burst_rect, downscale_width=0)
+        if frame.client_rect != burst_rect or frame.size != (burst_rect.w, burst_rect.h):
+            raise RuntimeError("连点检测区域超出屏幕，已停止")
+        guard.heartbeat()
+        return frame
+
+    def make_clicker(hold_ms: int):
+        def clicker(x: float, y: float, label: str) -> bool:
+            if controller is None:
+                guard.allow_input(label, f"({x:.0f},{y:.0f})")
+                return True
+            if not is_foreground(info.hwnd) or not same_geometry(info):
+                guard.stop.request("游戏窗口位置、分辨率或前台状态已变化。请重新预览后再启动。")
+                guard.check()
+            return controller.click(x, y, press_ms=hold_ms, label=label,
+                                    move_wait_ms=settings.buy.burst_move_wait_ms if label == "burst-buy" else 12)
+
+        return clicker
+
+    # ---- 阶段 1：点亮即点 ----
+    pad = settings.snipe.capture_pad
+    grab_client = Rect(
+        unlock_roi.x - pad, unlock_roi.y - pad, unlock_roi.w + 2 * pad, unlock_roi.h + 2 * pad
+    ).clip(w, h) or unlock_roi
+    grab_rect = Rect(info.client_x + grab_client.x, info.client_y + grab_client.y, grab_client.w, grab_client.h)
+
+    def unlock_frame():
+        f = source.grab(grab_rect, downscale_width=None)
+        guard.heartbeat()
+        return f
+
+    runner = ClickOnceRunner(
+        guard=guard,
+        cfg=settings.snipe,
+        btn_screen=unlock_screen,
+        frame_provider=unlock_frame,
+        clicker=make_clicker(settings.snipe.click_hold_ms),
+        foreground_check=check_target,
+        logger_scope="flow",
+    )
+
+    stage1 = None
+    buy_result = None
+    loop_result = None
+    evidence_paths: list[str] = []
+    preflight = None
+
+    def probe_current(frame):
+        return probe_dialog(
+            frame.crop_safe(dialog_rois_live["bg"]),
+            frame.crop_safe(dialog_rois_live["banner"]),
+            frame.crop_safe(dialog_rois_live["buy"]),
+        )
+
+    clock_warp: ClockWarp | ClockClient | None = None
+
+    def buy_once() -> BuyFlowResult:
+        cfg = BuyFlowConfig.from_settings(settings.buy, settings.snipe)
+        b_runner = BuyFlowRunner(
+            guard=guard,
+            cfg=cfg,
+            frame_provider=full_frame,
+            clicker=make_clicker(settings.buy.buy_hold_ms),
+            burst_clicker=make_clicker(settings.buy.burst_press_ms),
+            burst_frame_provider=burst_frame,
+            rois=dialog_rois_live,
+            foreground_check=check_target,
+            countdown_reader=read_countdown,
+            clock_warp_fn=clock_warp.warp if clock_warp is not None else None,
+            logger_scope="flow",
+        )
+        res = b_runner.run()
+        reset_budget_if_needed()
+        p = evidence_from_frame(full_frame(), dialog_rois_live, evidence_dir, f"round_stage2_{len(evidence_paths)}")
+        if p:
+            evidence_paths.append(str(p))
+        return res
+
+    def refresh_list() -> tuple[float, float] | None:
+        """点右上角的环形刷新按钮。只在确认没有弹窗时执行。"""
+        frame = full_frame()
+        probe = probe_current(frame)
+        if probe.present:
+            logger.bind(scope="loop").error(f"刷新前发现弹窗仍在（{probe.state.value}），拒绝点击刷新")
+            return None
+        roi = dialog_rois_live["refresh"]
+        crop = frame.crop_safe(roi)
+        if crop is None or crop.size == 0:
+            logger.bind(scope="loop").error(f"刷新按钮 ROI 不在抓取范围内: {roi}")
+            return None
+        cx, cy = frame.point_from_crop(roi, crop.shape[1] // 2, crop.shape[0] // 2)
+        ok = make_clicker(settings.loop.refresh_hold_ms)(cx, cy, "refresh")
+        return (cx, cy) if ok else None
+
+    def wait_list_ready() -> bool:
+        deadline = time.monotonic() + settings.loop.refresh_wait_ms / 1000.0
+        stable = 0
+        prev = None
+        while time.monotonic() < deadline:
+            guard.check()
+            frame = full_frame()
+            if probe_current(frame).present:
+                stable = 0
+                prev = None
+                time.sleep(0.05)
+                continue
+            thumb = cv2.resize(
+                cv2.cvtColor(frame.image, cv2.COLOR_BGR2GRAY), (96, 54), interpolation=cv2.INTER_AREA
+            )
+            if prev is not None and float(np.abs(thumb.astype(np.int16) - prev.astype(np.int16)).mean()) <= 1.0:
+                stable += 1
+            else:
+                stable = 0
+            prev = thumb
+            if stable >= settings.loop.stable_frames:
+                logger.bind(scope="loop").info("列表已刷新并稳定")
+                return True
+            time.sleep(0.05)
+        return False
+
+    def click_roi(roi_name: str, label: str, hold_ms: int | None = None) -> tuple[float, float] | None:
+        """点某个布局 ROI 的中心（坐标经帧换算并做越界自检）。"""
+        frame = full_frame()
+        roi = dialog_rois_live.get(roi_name) or layout.resolve(roi_name, w, h)
+        crop = frame.crop_safe(roi)
+        if crop is None or crop.size == 0:
+            logger.bind(scope="loop").error(f"{label}: ROI {roi_name} 不在抓取范围内")
+            return None
+        cx, cy = frame.point_from_crop(roi, crop.shape[1] // 2, crop.shape[0] // 2)
+        if not (roi.x + info.client_x - 8 <= cx <= roi.x + info.client_x + roi.w + 8):
+            logger.bind(scope="loop").error(f"{label}: 坐标越界 ({cx:.0f},{cy:.0f})")
+            return None
+        ok = make_clicker(hold_ms if hold_ms is not None else settings.loop.refresh_hold_ms)(cx, cy, label)
+        return (cx, cy) if ok else None
+
+    def press_esc() -> bool:
+        """用 SendInput 发一次 Esc（关闭卡住的弹窗，等价于用户按 Esc）。"""
+        if controller is None:
+            guard.allow_input("esc", "recover")
+            return True
+        try:
+            return controller.tap_key("esc", label="recover-esc")
+        except Exception as exc:
+            logger.bind(scope="loop").warning(f"发送 Esc 失败: {exc}")
+            return False
+
+    def recover_to_list(why: str) -> bool:
+        """把界面拉回「关注列表」：关弹窗 → 点刷新 → 等列表稳定。
+
+        绝不点击「充值」；余额不足横幅只点「取消」。
+        """
+        log = logger.bind(scope="loop")
+        log.warning(f"自愈开始（{why}）")
+        if args.live and not is_admin():
+            log.error("非管理员无法发送点击，自愈不可用")
+            return False
+        for attempt in range(1, 4):
+            guard.check()
+            try:
+                frame = full_frame()
+            except Exception as exc:
+                log.warning(f"自愈第 {attempt} 次：抓屏失败 {exc}")
+                time.sleep(0.3)
+                continue
+            probe = probe_current(frame)
+            log.info(f"自愈第 {attempt} 次：当前界面 {probe.state.value}")
+
+            if probe.state is DialogState.NO_BALANCE:
+                if not settings.loop.recover_no_balance:
+                    log.warning("配置禁止自动关闭余额不足横幅")
+                    return False
+                point = click_roi("cancel", "recover-cancel")
+                if point is None:
+                    log.warning("点「取消」失败，改用 Esc")
+                    press_esc()
+                time.sleep(0.45)
+                continue
+
+            if probe.present:  # 外观购买弹窗还在
+                if not settings.loop.recover_close_dialog:
+                    log.warning("配置禁止自动关闭二级窗口")
+                    return False
+                if not press_esc():
+                    click_roi("dialog_esc", "recover-dialog-esc")
+                time.sleep(0.45)
+                continue
+
+            # 已经是列表：刷新并等稳定
+            point = refresh_list()
+            if point is None:
+                time.sleep(0.3)
+                continue
+            return wait_list_ready()
+
+        log.error(f"自愈失败（{why}），界面仍未回到列表")
+        return False
+
+    def reset_budget_if_needed() -> None:
+        if settings.loop.reset_budget_each_round:
+            guard.budget.reset()
+
+    try:
+        if settings.buy.clock_warp_enabled and settings.buy.burst_enabled:
+            if guard.dry_run:
+                clock_warp = ClockWarp(settings.buy.clock_warp_seconds, dry_run=True,
+                                       restore_after_s=settings.buy.clock_warp_restore_s)
+            else:
+                clock_warp = ClockClient(settings.buy.clock_warp_seconds,
+                                         settings.buy.clock_warp_restore_s,
+                                         settings.log_dir / "clock_warp_state.json")
+        # 前置检查：界面上是否已经挂着模态（余额不足横幅 / 未关闭的购买弹窗）
+        # 置前后 dxcam 可能给到过期帧，先丢弃两帧
+        frame0 = source.discard_stale(full_rect, times=3)
+        preflight = probe_current(frame0)
+        if preflight.state is DialogState.NO_BALANCE:
+            console.print(
+                "[red]当前界面已处于「余额不足」提示[/red]（常驻横幅）。\n"
+                "请先充值，或手动点「取消」回到关注列表后重试。本程序不会点击「充值」。"
+            )
+            evidence_paths.append(str(evidence_from_frame(full_frame(), dialog_rois_live, evidence_dir, "preflight")))
+        elif preflight.state is not DialogState.ABSENT:
+            console.print(
+                "[yellow]当前界面上已经有一个弹窗[/yellow]，因此**跳过「点亮即点」**，只做二级界面判定。\n"
+                "如果你要重新抢购，请先在游戏里关掉它（Esc 或「取消」）回到关注列表，再运行本命令。"
+            )
+
+        if preflight.state is DialogState.ABSENT:
+            if loop_enabled:
+                from ..flows.refresh_loop import RefreshLoopRunner
+
+                loop_runner = RefreshLoopRunner(
+                    guard=guard,
+                    cfg=settings.loop,
+                    arm=runner.run,
+                    buy=buy_once,
+                    refresh=refresh_list,
+                    wait_list=wait_list_ready,
+                    recover=recover_to_list,
+                    foreground_check=check_target,
+                    logger_scope="loop",
+                )
+                loop_result = loop_runner.run()
+            else:
+                stage1 = runner.run()
+                if stage1.outcome in (ClickOutcome.SENT, ClickOutcome.DRY_RUN):
+                    if stage1.outcome is ClickOutcome.DRY_RUN:
+                        logger.bind(scope="flow").info("演练未打开真实弹窗，可用 --rehearse 离线检查二级流程")
+                        if args.clock_warp:
+                            from copy import copy
+                            replay = copy(args)
+                            replay.rehearse = True
+                            replay.image = settings.root / "assets" / "reference" / "buy_dialog_1365x768.png"
+                            console.print("以下切换到参考图演练，不代表游戏实测。")
+                            if _offline(replay, settings, console) != EXIT_OK:
+                                return EXIT_NOT_READY
+                    else:
+                        buy_result = buy_once()
+        elif preflight.state is not DialogState.ABSENT and not loop_enabled:
+            logger.bind(scope="flow").info("界面已有弹窗：直接判定二级界面")
+            buy_result = buy_once()
+    except StopRequested as exc:
+        console.print(f"[yellow]已急停: {exc}[/yellow]")
+        return EXIT_ABORTED
+    finally:
+        try:
+            if clock_warp is not None:
+                clock_warp.close()
+        finally:
+            hotkeys.stop()
+            source.close()
+
+    table = Table(title="两段式流程结果", show_header=False)
+    if guard.dry_run:
+        table.add_row("运行模式", "[bold yellow]DRY-RUN（未加 --live，不会真实点击）[/bold yellow]")
+    else:
+        table.add_row("运行模式", "[bold red]LIVE（会发出真实点击）[/bold red]")
+    if preflight is not None:
+        table.add_row("前置界面", f"{preflight.state.value} ({preflight.reason})")
+    if loop_result is not None:
+        table.add_row("流程", f"刷新循环（{len(loop_result.rounds)} 轮）")
+        table.add_row("停止原因", f"{loop_result.stop_code.value} - {loop_result.stop_reason}")
+        table.add_row("自愈次数", str(loop_result.recoveries))
+        table.add_row("疑似成交", f"{loop_result.bought_rounds} 轮")
+        table.add_row("总点击", f"{loop_result.total_clicks} 次")
+        rounds_table = Table(title="每轮明细", header_style="bold")
+        for col in ("轮", "按钮", "价格", "二级结果", "连点", "均间隔", "刷新", "备注"):
+            rounds_table.add_column(col)
+        for r in loop_result.rounds:
+            rounds_table.add_row(
+                str(r.index),
+                r.unlock_state,
+                r.price_color,
+                r.buy_outcome or "-",
+                str(r.buy_clicks),
+                f"{r.interval_avg_ms:.0f}ms" if r.interval_avg_ms else "-",
+                "是" if r.refreshed else "否",
+                r.note[:40],
+            )
+        console.print(rounds_table)
+    elif stage1 is not None:
+        table.add_row(
+            "解锁点击", {"sent": "已发送", "dry-run": "dry-run 拦截", "blocked": "未点击"}[stage1.outcome.value]
+        )
+        table.add_row("解锁坐标", f"({stage1.point[0]:.0f},{stage1.point[1]:.0f})" if stage1.point else "-")
+        table.add_row("按钮状态", stage1.state.value)
+        table.add_row("价格颜色", stage1.price_color.value)
+    if stage1 is None and preflight is not None and preflight.state is not DialogState.ABSENT:
+        table.add_row("跳过原因", "界面已有弹窗，未执行「点亮即点」")
+    if buy_result is not None:
+        table.add_row("二级说明", buy_result.reason)
+        table.add_row("购买点击", "仅模拟" if guard.dry_run else "已发送，成交未确认" if buy_result.clicked_buy else "未发送")
+        if buy_result.buy_clicks:
+            table.add_row("连点次数", str(buy_result.buy_clicks))
+        if buy_result.countdown_s is not None:
+            table.add_row("触发时剩余", f"{buy_result.countdown_s:.1f}s")
+        if buy_result.clock_warped:
+            at = buy_result.clock_warp_at_s
+            table.add_row(
+                ("模拟时钟" if buy_result.clock_simulated else "时钟前移") + ("（估算）" if buy_result.clock_estimated else ""),
+                f"是（+{buy_result.clock_warp_offset_s:.1f}s，触发时剩余 {at:.2f}s）"
+                if at is not None
+                else f"是（+{buy_result.clock_warp_offset_s:.1f}s）",
+            )
+        if buy_result.measured_avg_ms:
+            iv = buy_result.measured_intervals_ms
+            table.add_row("实测调用间隔", f"{min(iv):.1f}~{max(iv):.1f}ms，均值 {buy_result.measured_avg_ms:.1f}ms")
+            table.add_row("模拟频率" if guard.dry_run else "调用频率", f"{1000 / buy_result.measured_avg_ms:.2f} 次/秒")
+        if buy_result.last_probe is not None:
+            table.add_row("二级识别", buy_result.last_probe.describe())
+    if loop_result is not None and loop_result.stop_code.value in {
+        "no_balance",
+        "dialog_stuck",
+        "refresh_failed",
+        "idle",
+        "foreground_lost",
+        "error",
+    }:
+        console.print(
+            f"[yellow]循环因 {loop_result.stop_code.value} 结束[/yellow]：{loop_result.stop_reason}\n"
+            "（通常说明自愈也没能把界面拉回列表，请人工确认界面状态）"
+        )
+    console.print(table)
+    for p in evidence_paths:
+        console.print(f"证据图: {p}")
+
+    if stage1 is not None and stage1.outcome is ClickOutcome.DRY_RUN:
+        from rich.panel import Panel
+
+        console.print(
+            Panel(
+                "[bold yellow]本次是 DRY-RUN：识别与定位都正常，但[red]没有发出任何鼠标点击[/red]。[/bold yellow]\n\n"
+                "识别结果：按钮状态 = "
+                f"[green]{stage1.state.value}[/green]，价格色 = [green]{stage1.price_color.value}[/green]，"
+                f"点击坐标 = ({stage1.point[0]:.0f},{stage1.point[1]:.0f})\n\n"
+                "真实执行请复制下面这条（在[bold]管理员窗口[/bold]里）：\n"
+                "  [bold cyan]sniper snipe-flow --live --burst[/bold cyan]\n\n"
+                "只需单次购买（不连点）：\n"
+                "  [bold cyan]sniper snipe-flow --live --allow-buy[/bold cyan]",
+                title="dry-run 未点击",
+                border_style="yellow",
+            )
+        )
+
+    _write_result(
+        evidence_dir,
+        {
+            "preflight": None
+            if preflight is None
+            else {"state": preflight.state.value, "reason": preflight.reason, "probe": preflight.describe()},
+            "stage1": None
+            if stage1 is None
+            else {
+                "outcome": stage1.outcome.value,
+                "state": stage1.state.value,
+                "price_color": stage1.price_color.value,
+                "point": list(stage1.point) if stage1.point else None,
+                "reason": stage1.reason,
+                "samples": stage1.samples,
+                "mean_sample_ms": round(stage1.mean_sample_ms, 2),
+            },
+            "stage2": None
+            if buy_result is None
+            else {
+                "outcome": buy_result.outcome.value,
+                "reason": buy_result.reason,
+                "observed_dialog": buy_result.observed_dialog,
+                "clicked_buy": buy_result.clicked_buy and not guard.dry_run,
+                "buy_clicks": buy_result.buy_clicks,
+                "intervals_ms": buy_result.intervals_ms,
+                "measured_intervals_ms": buy_result.measured_intervals_ms,
+                "clock_simulated": buy_result.clock_simulated,
+                "clock_estimated": buy_result.clock_estimated,
+                "countdown_s": buy_result.countdown_s,
+                "clock_warped": buy_result.clock_warped,
+                "clock_warp_offset_s": buy_result.clock_warp_offset_s,
+                "clock_warp_at_s": buy_result.clock_warp_at_s,
+                "point": list(buy_result.point) if buy_result.point else None,
+                "elapsed_s": round(buy_result.elapsed_s, 3),
+                "samples": buy_result.samples,
+                "probe": buy_result.last_probe.describe() if buy_result.last_probe else None,
+            },
+            "exit_code": _exit_code(stage1, buy_result, preflight, loop_result),
+            "loop": None if loop_result is None else {
+                "stop_code": loop_result.stop_code.value,
+                "reason": loop_result.stop_reason,
+                "measured_avg_ms": [r.interval_avg_ms for r in loop_result.rounds],
+            },
+            "admin": is_admin(),
+            "live": args.live,
+            "allow_buy": settings.buy.allow_buy,
+        },
+    )
+
+    return _exit_code(stage1, buy_result, preflight, loop_result)
+
+
+def _exit_code(stage1, buy_result, preflight, loop_result):
+    if buy_result is not None and buy_result.outcome is BuyOutcome.NO_BALANCE:
+        return EXIT_NO_BALANCE
+    if preflight is not None and preflight.state is DialogState.NO_BALANCE:
+        return EXIT_NO_BALANCE
+    if loop_result is not None:
+        from ..flows.refresh_loop import StopCode
+
+        code = loop_result.stop_code
+        if code is StopCode.NO_BALANCE:
+            return EXIT_NO_BALANCE
+        if code is StopCode.STOP_REQUESTED:
+            return EXIT_ABORTED
+        if code is StopCode.FOREGROUND_LOST:
+            return EXIT_NOT_FOREGROUND
+        if code is StopCode.IDLE:
+            return EXIT_NOT_READY
+        if code in (StopCode.DRY_RUN, StopCode.MAX_ROUNDS):
+            return EXIT_OK
+        return 1
+    if buy_result is not None:
+        if buy_result.outcome is BuyOutcome.ABORTED:
+            return EXIT_NOT_FOREGROUND if "前台" in buy_result.reason else EXIT_ABORTED
+        if buy_result.outcome in (BuyOutcome.READY_NOT_BOUGHT, BuyOutcome.BOUGHT,
+                                  BuyOutcome.BOUGHT_DIALOG_CLOSED):
+            return EXIT_OK
+        if buy_result.outcome is BuyOutcome.BURST_DIALOG_GONE and buy_result.buy_clicks:
+            return EXIT_OK
+        return EXIT_NOT_READY
+    if stage1 is not None:
+        if "前台" in stage1.reason:
+            return EXIT_NOT_FOREGROUND
+        if stage1.outcome is ClickOutcome.DRY_RUN:
+            return EXIT_OK
+    return EXIT_NOT_READY
+
+
+def _write_result(evidence_dir: Path, payload: dict) -> None:
+    import json
+
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    (evidence_dir / "result.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
